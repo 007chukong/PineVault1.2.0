@@ -1,4 +1,16 @@
 # 更新日志
+## 1.2.7（2026-12-03）
+- 尝试修复在小米14（HyperOS 4.0.2）上，指纹解锁开启失败的问题。
+  原因：设备验证解锁原先使用带生物识别约束的密钥，部分机型上该密钥反复抛
+  UserNotAuthenticatedException，使 flutter_secure_storage 11 进入“密钥不匹配 → 删除重建 → 再初始化”的无限递归，
+  最终堆内存溢出崩溃。
+- 修复方式：不再使用 AndroidOptions.biometric()，改为由 local_auth 在本进程内完成指纹/面容认证，
+  认证通过后再读写普通 Keystore 保护的存储项；显式关闭 resetOnError / migrateOnAlgorithmChange /
+  migrateWithBackup，改用新命名空间 pine_vault_device_unlock_v2，绕开设备上已写坏的旧状态；
+  存储读写加入 20 秒超时，避免 KeyStore 卡死时界面无响应。
+- 注意：本版本尚未在小米14（HyperOS 4.0.2）真机验证。若仍失败，请先用主密码解锁，
+  再到设置页关闭后重新开启「设备验证解锁」。
+
 ## 1.2.6（2026-09-27）
 - 新增「回收站」：删除密码不再直接消失，会先移入回收站，可随时「找回」；
   回收站内容随密码库一起加密保存，30 天后自动清理，也可以手动「彻底删除」。

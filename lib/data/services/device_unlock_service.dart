@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/services.dart';
@@ -32,13 +33,32 @@ class DeviceUnlockService {
     'app.pinevault.client/device_unlock_macos',
   );
 
-  static const _androidOptions = AndroidOptions.biometric(
-    enforceBiometrics: true,
-    biometricType: AndroidBiometricType.biometricOrDeviceCredential,
-    storageNamespace: 'pine_vault_device_unlock',
-    biometricPromptTitle: '验证身份以解锁松匣',
-    biometricPromptSubtitle: '使用指纹、面容或设备锁屏密码',
-    biometricPromptNegativeButton: '取消',
+  // 1.2.7 修复：不再使用 AndroidOptions.biometric()。
+  //
+  // flutter_secure_storage 11.0.0 的 biometric() 工厂会把 key/storage 算法
+  // 强制定为 AES_GCM_NoPadding，并且 resetOnError 与
+  // migrateOnAlgorithmChange 默认都是 true。在该配置下，KeyStore 抛出的
+  // UserNotAuthenticatedException（InvalidKeyException 的子类）会被插件
+  // 当作 "key mismatch"，进入 handleKeyMismatch()，迁移失败后再执行
+  // deleteAllDataAndKeys()，而该方法结尾会重新调用
+  // initializeStorageCipher()。只要底层的 KeyStore/认证条件没有变化，
+  // 这里就会无限递归，每轮还会拼接 Log.e 字符串，最终 256MB 堆 OOM。
+  // 现象就是：开启指纹解锁立刻卡死/闪退，device_unlock.json 永远写不出来。
+  //
+  // 因此这里改为普通配置 + local_auth 自行认证：
+  // - key 不再绑定 setUserAuthenticationRequired，杜绝 UserNotAuthenticated；
+  // - 显式关闭 resetOnError / migrateOnAlgorithmChange，阻断删除-重建递归；
+  // - 使用新的 storageNamespace，绕开设备上已经写坏的旧命名空间状态。
+  static const _androidStorageNamespace = 'pine_vault_device_unlock_v2';
+  static const _androidOptions = AndroidOptions(
+    resetOnError: false,
+    migrateOnAlgorithmChange: false,
+    migrateWithBackup: false,
+    enforceBiometrics: false,
+    keyCipherAlgorithm:
+        KeyCipherAlgorithm.RSA_ECB_OAEPwithSHA_256andMGF1Padding,
+    storageCipherAlgorithm: StorageCipherAlgorithm.AES_GCM_NoPadding,
+    storageNamespace: _androidStorageNamespace,
   );
   static const _iosOptions = IOSOptions(
     accessibility: KeychainAccessibility.passcode,
@@ -54,10 +74,16 @@ class DeviceUnlockService {
     label: '松匣设备解锁',
   );
 
+  /// 认证结果的进程内复用窗口，避免一次解锁流程里连续弹多次生物识别。
+  static const _authGrace = Duration(seconds: 60);
+
+  /// 安全存储的硬超时：即使底层 KeyStore 卡住也要把控制权交回 UI。
+  static const _storageTimeout = Duration(seconds: 20);
+
   final FlutterSecureStorage _storage;
   final LocalAuthentication _authentication;
   final DirectoryProvider _directoryProvider;
-  bool _androidStorageReady = false;
+  DateTime? _lastAuthAt;
 
   bool get platformSupported =>
       Platform.isAndroid ||
@@ -89,8 +115,9 @@ class DeviceUnlockService {
     if (!await isAvailable()) {
       throw const DeviceUnlockException('当前设备没有可用的系统验证方式');
     }
-    if (!Platform.isAndroid &&
-        !Platform.isMacOS &&
+    // Android 也改为先走 local_auth：安全存储的 key 不再绑定用户认证，
+    // 认证责任由本服务承担，不再依赖插件内部的 BiometricPrompt。
+    if (!Platform.isMacOS &&
         !await _authenticate('验证身份以开启设备验证解锁')) {
       throw const DeviceUnlockException('设备验证已取消');
     }
@@ -115,17 +142,23 @@ class DeviceUnlockService {
       'vaultKey': base64Encode(vaultKey),
     });
     try {
-      await _storage.write(
-        key: _storageKey,
-        value: payload,
-        aOptions: _androidOptions,
-        iOptions: _iosOptions,
-        mOptions: _macOptions,
-      );
-      if (Platform.isAndroid) _androidStorageReady = true;
+      await _storage
+          .write(
+            key: _storageKey,
+            value: payload,
+            aOptions: _androidOptions,
+            iOptions: _iosOptions,
+            mOptions: _macOptions,
+          )
+          .timeout(_storageTimeout);
+      _lastAuthAt = DateTime.now();
       await _writeMarker(vaultId);
     } catch (error) {
-      await _deleteStoredKey();
+      try {
+        await _deleteStoredKey();
+      } on Object {
+        // 忽略清理阶段的二次失败，优先把原始错误抛给上层。
+      }
       throw DeviceUnlockException(_readableStorageError(error));
     }
   }
@@ -156,20 +189,22 @@ class DeviceUnlockService {
       throw const DeviceUnlockException('设备验证已取消');
     }
     if (Platform.isAndroid &&
-        requireFreshAuthentication &&
-        _androidStorageReady &&
-        !await _authenticate('验证身份以解锁松匣')) {
+        !await _ensureAuthenticated(
+          '验证身份以解锁松匣',
+          force: requireFreshAuthentication,
+        )) {
       throw const DeviceUnlockException('设备验证已取消');
     }
 
     try {
-      final encoded = await _storage.read(
-        key: _storageKey,
-        aOptions: _androidOptions,
-        iOptions: _iosOptions,
-        mOptions: _macOptions,
-      );
-      if (Platform.isAndroid) _androidStorageReady = true;
+      final encoded = await _storage
+          .read(
+            key: _storageKey,
+            aOptions: _androidOptions,
+            iOptions: _iosOptions,
+            mOptions: _macOptions,
+          )
+          .timeout(_storageTimeout);
       if (encoded == null) {
         throw const DeviceUnlockException('设备解锁信息已失效，请使用主密码重新绑定');
       }
@@ -180,6 +215,7 @@ class DeviceUnlockService {
           decoded['vaultKey'] is! String) {
         throw const DeviceUnlockException('设备解锁信息与当前密码库不匹配');
       }
+      _lastAuthAt = DateTime.now();
       return base64Decode(decoded['vaultKey'] as String);
     } on DeviceUnlockException {
       rethrow;
@@ -193,9 +229,20 @@ class DeviceUnlockService {
       await _deleteStoredKey();
       final marker = await _markerFile();
       if (await marker.exists()) await marker.delete();
+      _lastAuthAt = null;
     } catch (error) {
       throw DeviceUnlockException(_readableStorageError(error));
     }
+  }
+
+  Future<bool> _ensureAuthenticated(String reason, {bool force = false}) async {
+    final last = _lastAuthAt;
+    if (!force && last != null && DateTime.now().difference(last) < _authGrace) {
+      return true;
+    }
+    final ok = await _authenticate(reason);
+    if (ok) _lastAuthAt = DateTime.now();
+    return ok;
   }
 
   Future<bool> _authenticate(String reason) async {
@@ -224,13 +271,14 @@ class DeviceUnlockService {
       await _macChannel.invokeMethod<void>('disable');
       return;
     }
-    await _storage.delete(
-      key: _storageKey,
-      aOptions: _androidOptions,
-      iOptions: _iosOptions,
-      mOptions: _macOptions,
-    );
-    if (Platform.isAndroid) _androidStorageReady = false;
+    await _storage
+        .delete(
+          key: _storageKey,
+          aOptions: _androidOptions,
+          iOptions: _iosOptions,
+          mOptions: _macOptions,
+        )
+        .timeout(_storageTimeout);
   }
 
   Future<Map<String, dynamic>?> _readMarker() async {
@@ -259,6 +307,9 @@ class DeviceUnlockService {
   }
 
   String _readableStorageError(Object error) {
+    if (error is TimeoutException) {
+      return '设备安全存储无响应，请重新打开应用后使用主密码解锁';
+    }
     if (error is PlatformException) {
       final message = error.message?.trim();
       if (error.code == 'device_unavailable') {
@@ -276,6 +327,13 @@ class DeviceUnlockService {
       final normalized = message?.toLowerCase() ?? '';
       if (normalized.contains('cancel') || normalized.contains('canceled')) {
         return '设备验证已取消';
+      }
+      if (Platform.isAndroid &&
+          (normalized.contains('key') ||
+              normalized.contains('keystore') ||
+              normalized.contains('cipher') ||
+              normalized.contains('padding'))) {
+        return '设备安全存储已失效，请关闭设备验证解锁后重新开启';
       }
     }
     return '设备安全存储不可用，请使用主密码解锁';
