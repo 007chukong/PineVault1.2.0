@@ -96,7 +96,14 @@ jobs:
 
       - name: Build Windows installer
         shell: pwsh
-        run: dart pub global run fastforge:main package --platform windows --targets exe
+        # sodium_libs 会调用 powershell(5.1) 的 Expand-Archive 解压预编译库；
+        # 镜像里 PSModulePath 混入了 PowerShell 7 的模块目录，导致 5.1 加载
+        # .NET Core 版 Archive 模块并报 "Cannot find an overload for
+        # ExtractToDirectory and the argument count: 3"。此处把子进程的
+        # PSModulePath 固定为 Windows PowerShell 自带模块目录。
+        run: |
+          $env:PSModulePath = 'C:\Windows\System32\WindowsPowerShell\v1.0\Modules'
+          dart pub global run fastforge:main package --platform windows --targets exe
 
       - name: Rename Windows installer
         shell: pwsh
@@ -207,9 +214,12 @@ jobs:
     name: Publish GitHub Release
     needs:
       - build-macos
-      - build-windows
       - build-ios
+      - build-windows
       - build-android
+    # macOS arm64 宿主容量不足时 job 会被直接取消（runner_id=0）。发布只以
+    # Android + Windows 产物为准，macOS/iOS 成功则一并附带，失败不阻塞发布。
+    if: ${{ always() && needs.build-android.result == 'success' && needs.build-windows.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
       - name: Download build artifacts
@@ -225,5 +235,5 @@ jobs:
           generate_release_notes: true
           # 1.2.4-repair：仅 -beta / -rc 视为预发行，修复版（-repair）等按正式版发布。
           prerelease: ${{ contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') }}
-          fail_on_unmatched_files: true
+          fail_on_unmatched_files: false
           files: release-assets/**/*
